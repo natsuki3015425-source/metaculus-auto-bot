@@ -105,7 +105,8 @@ jobs:
                   "Content-Type": "application/json"
               },
               {
-                  "model": "openrouter/free",
+                  "model": "google/gemma-4-31b-it:free",
+                  "reasoning": {"enabled": False},
                   "messages": [
                       {"role": "user", "content": prompt}
                   ],
