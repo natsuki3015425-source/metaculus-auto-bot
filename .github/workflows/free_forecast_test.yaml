@@ -12,6 +12,7 @@ concurrency:
 
 jobs:
   forecast_test:
+    if: github.event.repository.visibility == 'public'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -60,6 +61,30 @@ jobs:
                   req, timeout=90
               ) as res:
                   return json.load(res)
+
+          # Fail closed if the current key is not verified as free-only.
+          def zero(value):
+              try:
+                  return value is not None and Decimal(str(value)) == 0
+              except Exception:
+                  return False
+
+          def verify_key():
+              try:
+                  info = request_json(router + "/key", ai_headers)["data"]
+              except Exception:
+                  raise SystemExit("STOP: Cannot verify API key limits")
+              if (
+                  info.get("is_free_tier") is not True
+                  or not zero(info.get("limit"))
+                  or not zero(info.get("limit_remaining"))
+                  or not zero(info.get("usage"))
+                  or not zero(info.get("byok_usage"))
+              ):
+                  raise SystemExit("STOP: Free tier and zero-dollar key not verified")
+              print("Preflight: free tier and zero-dollar key verified")
+
+          verify_key()
 
           params = urllib.parse.urlencode({
               "tournaments": "bot-testing-area",
@@ -150,9 +175,8 @@ jobs:
               supported = m.get("supported_parameters", [])
               model_id = m["id"].lower()
               return (
-                  0 if "structured_outputs" in supported else 1,
+                  1 if "reasoning" in supported else 0,
                   1 if "gemma-4-31b" in model_id else 0,
-                  0 if "gemma" in model_id else 1,
                   model_id
               )
 
@@ -204,30 +228,9 @@ jobs:
                   }
               }
 
-              if "reasoning" in supported:
-                  payload["reasoning"] = {
-                      "enabled": False
-                  }
-
-              if "structured_outputs" in supported:
-                  payload["provider"]["require_parameters"] = True
-                  payload["response_format"] = {
-                      "type": "json_schema",
-                      "json_schema": {
-                          "name": "forecast",
-                          "strict": True,
-                          "schema": {
-                              "type": "object",
-                              "properties": {
-                                  "probability": {
-                                      "type": "integer"
-                                  }
-                              },
-                              "required": ["probability"],
-                              "additionalProperties": False
-                          }
-                      }
-                  }
+              # Minimal payload, no optional schema/reasoning parameters.
+              # Never enable paid tools, plugins or web search.
+              verify_key()
 
               try:
                   result = request_json(
@@ -237,15 +240,45 @@ jobs:
                   )
 
               except urllib.error.HTTPError as e:
+                  # Public logs: classify errors without printing raw
+                  # response bodies, prompts, headers or credentials.
+                  categories = {
+                      "privacy": ("data policy", "privacy", "data collection", "data retention", "zdr", "data policies"),
+                      "price": ("max price", "pricing", "price limit"),
+                      "parameters": ("parameter", "schema", "reasoning", "response format"),
+                      "no_endpoint": ("no endpoint", "no provider", "no available"),
+                      "rate_limit": ("rate limit", "too many requests"),
+                      "credit_or_key": ("credit", "api key", "budget"),
+                      "model": ("invalid model", "model not found", "not a valid model"),
+                      "context": ("context length", "context window", "too many tokens"),
+                  }
                   try:
-                      error = json.loads(e.read()).get("error", {})
+                      error = json.loads(e.read(65536)).get("error", {})
                       meta = error.get("metadata") or {}
                       source = meta.get("limit_source", "")
+                      msg = (
+                          str(error.get("message", "")) + " "
+                          + str(meta.get("failed_routing_step", ""))
+                          + " " + str(meta.get("reason", ""))
+                      ).lower()
+                      reasons = [
+                          name for name, hints in categories.items()
+                          if any(hint in msg for hint in hints)
+                      ]
                   except Exception:
-                      source = ""
+                      source, reasons = "", []
 
+                  known_sources = {
+                      "upstream_provider_shared_pool",
+                      "openrouter_free_tier_per_minute",
+                      "openrouter_free_tier_daily",
+                      "openrouter_key_limit",
+                      "openrouter_credits",
+                      "openrouter_in_flight_budget"
+                  }
                   print("OpenRouter HTTP:", e.code)
-                  print("Limit source:", source or "unknown")
+                  print("Limit source:", source if source in known_sources else "unknown")
+                  print("Error category:", ", ".join(reasons) or "unknown")
 
                   if e.code == 429:
                       if source != "upstream_provider_shared_pool":
@@ -253,6 +286,9 @@ jobs:
                               "STOP: Account or unknown rate limit"
                           )
 
+                  elif e.code == 400:
+                      if "parameters" not in reasons or "credit_or_key" in reasons:
+                          raise SystemExit("STOP: Unclassified or unsafe HTTP 400")
                   elif e.code not in (404, 502, 503):
                       raise SystemExit(
                           f"STOP: HTTP {e.code}"
@@ -281,6 +317,9 @@ jobs:
                   raise SystemExit(
                       "STOP: Network or response error"
                   )
+
+              if result.get("error"):
+                  raise SystemExit("STOP: Error in API response")
 
               cost = result.get("usage", {}).get("cost")
 
